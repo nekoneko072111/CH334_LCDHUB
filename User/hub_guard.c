@@ -11,7 +11,7 @@ void HubGuard_Stop(HubGuard *g, HubAlarm alarm)
 {
     BSP_Power_AllOff();
     g->supply = SUPPLY_OFF;
-    g->enabled = g->ramp = g->settling = g->stable = 0;
+    g->enabled = g->ramp = g->settling = g->stable = g->hold_ports = 0;
     g->ocp = (HubOcp){0};
     g->alarm = alarm;
 }
@@ -128,7 +128,7 @@ void HubGuard_Sample(HubGuard *g, const HubReading *r, uint16_t now)
         HubGuard_Stop(g, ALARM_NONE);
         return;
     }
-    if (off_port_powered(g, r, now) || g->settling) return;
+    if (off_port_powered(g, r, now) || g->settling || g->hold_ports) return;
     for (unsigned i = 0; i < HUB_PORTS; ++i) {
         uint8_t bit = 1u << i;
         if ((g->enabled | g->faults) & bit) continue;

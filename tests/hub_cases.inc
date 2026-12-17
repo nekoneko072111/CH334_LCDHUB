@@ -323,7 +323,8 @@ static void check_guard(void)
 
 enum Scenario {
     CLEAN, REFERENCE, POWERED, ADAPTER, LOADED, SHORTED, NO_BIAS, UNSTABLE,
-    REVERSE, BAD_UP, LATE_ADAPTER, DRAIN_FAULT
+    REVERSE, BAD_UP, LATE_ADAPTER, DRAIN_FAULT, TRANSIENT, DROOP, COLLAPSE,
+    FAST_DRAIN, LOAD_RELEASE, BIG_SHIFT, LATE_LOAD, DRAIN_SHORT
 };
 
 static void check_auto(enum Scenario mode)
@@ -332,7 +333,7 @@ static void check_auto(enum Scenario mode)
     HubGuard g = {0};
     HubCalibration cal = {0};
     uint16_t now = 65400;
-    unsigned saved = 0;
+    unsigned saved = 0, drain = 0, glitches = 0;
     BSP_Power_AllOff();
     biased_ports = 0;
     for (unsigned k = 0; k < 1600 && !saved && !g.alarm; ++k) {
@@ -340,7 +341,8 @@ static void check_auto(enum Scenario mode)
         if (mode == ADAPTER) b.sum[IDX_ADP_V] = 99000;
         if (mode == POWERED) b.sum[IDX_P2_V] = 96500;
         if (mode == BAD_UP) b.sum[IDX_PC_I] = 0;
-        if (mode == LOADED) assert(!pwm[1] && !pwm[2]);
+        if (mode == LOADED || mode == BIG_SHIFT) assert(!pwm[1] && !pwm[2]);
+        if (mode == DROOP || mode == COLLAPSE) assert(!pwm[2]);
         if (mode == LATE_ADAPTER && biased_ports) b.sum[IDX_ADP_V] = 99000;
         if (mode == DRAIN_FAULT && z.phase == CAL_DRAIN) b.sum[IDX_PC_I] = 0;
         if (pwm[0]) {
@@ -350,28 +352,56 @@ static void check_auto(enum Scenario mode)
             if (mode == SHORTED) b.sum[IDX_PC_I] -= 4000;
             if (mode == REVERSE) b.sum[IDX_PC_I] += 500;
             if (mode == UNSTABLE && (k & 1)) b.sum[IDX_P1_I] += 500;
+            if (mode == BIG_SHIFT) b.sum[IDX_PC_V] += 500;
+            if (mode == TRANSIENT && !pwm[1] &&
+                (uint16_t)(now - g.ramp_start) >= HUB_TICKS(20) && glitches < 2) {
+                b.sum[IDX_PC_I] -= 300;
+                ++glitches;
+            }
         }
         if (pwm[1]) {
             b.sum[IDX_P2_V] = 99000;
             b.sum[IDX_P2_I] = biased_ports ? 83160 : 7110;
+            if (mode == DROOP) b.sum[IDX_P2_V] = 93000;
+            if (mode == COLLAPSE) b.sum[IDX_P2_V] = 32000;
         }
         if (pwm[2]) {
             b.sum[IDX_P3_V] = 99000;
             b.sum[IDX_P3_I] = biased_ports && mode != NO_BIAS ? 96030 : 3700;
+            if (mode == LATE_LOAD && z.phase == CAL_BIASED && z.count >= 15)
+                b.sum[IDX_PC_I] -= 200;
+            if (mode == TRANSIENT && z.phase == CAL_RAW && z.count == 16 && glitches == 2) {
+                b.sum[IDX_P3_V] -= 8000;
+                b.sum[IDX_P2_I] += 300;
+                ++glitches;
+            }
         }
-        if (mode == REFERENCE) {
-            /* Model off-state floors, port charging and discharge; use the
-             * bench's measured current and voltage windows when powered. */
-            b = (AdcBlock){ .sum = {90770,323,486,300,1200,99138,319,1325,1208} };
+        if (mode == REFERENCE || mode == FAST_DRAIN || mode == LOAD_RELEASE || mode == DRAIN_SHORT) {
+            /* Model the fully discharged port floors. Replay PA0/PC0 from
+             * the bench's empty discharge tail, then its powered window. */
+            b = (AdcBlock){ .sum = {90815,323,486,300,1200,98967,319,1325,1208} };
+            if (pwm[0]) { b.sum[IDX_PC_I] = 90770; b.sum[IDX_PC_V] = 99138; }
             if (pwm[0]) { b.sum[IDX_P1_I] = 7367; b.sum[IDX_P1_V] = 98478; }
             if (pwm[1]) { b.sum[IDX_P2_I] = 7107; b.sum[IDX_P2_V] = 99026; }
             if (pwm[2]) { b.sum[IDX_P3_I] = 4273; b.sum[IDX_P3_V] = 98749; }
-            if (biased_ports) {
+            if (biased_ports && pwm[2]) {
                 b = (AdcBlock){ .sum = {90770,90320,89400,90561,98630,99138,319,98722,99012} };
                 if (z.discard) b.sum[IDX_P2_I] = 49563;  /* range transition */
             }
-            if (z.phase == CAL_DRAIN && k < 290) b.sum[IDX_P3_V] = 5000;
+            if (z.phase == CAL_DRAIN && k < 290) {
+                static const AdcBlock tail[] = {
+                    { .sum = {90825,88423,87232,88515,97105,99179,321,97322,97358} },
+                    { .sum = {90827,84491,82673,84273,92655,99171,325,93164,92467} },
+                    { .sum = {90814,80805,78645,80402,88450,99153,321,89238,87943} }
+                };
+                if (drain < 3) b = tail[drain++];
+                else b.sum[IDX_P3_V] = 5000;
+                if (mode == FAST_DRAIN) b.sum[IDX_P2_V] = 2000;
+                if (mode == LOAD_RELEASE) b.sum[IDX_PC_I] += 180;
+                if (mode == DRAIN_SHORT) b.sum[IDX_PC_I] -= 2000;
+            }
         }
+        if (mode == LATE_LOAD && g.hold_ports) b.sum[IDX_PC_I] = 94800;
         saved = HubAutoZero_Sample(&z, &cal, &g, &b, now);
         assert(!pwm[PWR_A]);
         for (unsigned j = 0; j < 8; ++j) HubGuard_Ramp(&g, ++now);
@@ -379,20 +409,30 @@ static void check_auto(enum Scenario mode)
     }
     assert(!biased_ports && !g.enabled && !g.ramp);
     for (unsigned j = 0; j < PWR_NUM; ++j) assert(!pwm[j]);
-    if (mode != CLEAN && mode != REFERENCE) {
+    if (mode != CLEAN && mode != REFERENCE && mode != TRANSIENT) {
         static const HubAlarm reason[] = {
             [POWERED] = ALARM_VBUS, [ADAPTER] = ALARM_CAL_SOURCE, [LOADED] = ALARM_CAL_LOAD,
             [SHORTED] = ALARM_TOTAL, [NO_BIAS] = ALARM_CAL_DATA, [UNSTABLE] = ALARM_CAL_DATA,
             [REVERSE] = ALARM_REVERSE, [BAD_UP] = ALARM_CAL_DATA,
-            [LATE_ADAPTER] = ALARM_CAL_SOURCE, [DRAIN_FAULT] = ALARM_ADC
+            [LATE_ADAPTER] = ALARM_CAL_SOURCE, [DRAIN_FAULT] = ALARM_ADC,
+            [DROOP] = ALARM_CAL_PORT, [COLLAPSE] = ALARM_CAL_PORT,
+            [FAST_DRAIN] = ALARM_CAL_LOAD, [LOAD_RELEASE] = ALARM_CAL_LOAD,
+            [BIG_SHIFT] = ALARM_CAL_LOAD, [LATE_LOAD] = ALARM_CAL_LOAD, [DRAIN_SHORT] = ALARM_TOTAL
         };
         assert(!saved && g.alarm == reason[mode]);
+        if (mode == DROOP || mode == COLLAPSE) assert(g.faults == 2);
+        if (mode == FAST_DRAIN || mode == LOAD_RELEASE) assert(drain == 2);
+        if (mode == DRAIN_SHORT) assert(drain == 1);
         return;
     }
+    if (mode == TRANSIENT) assert(glitches == 3);
     assert(saved && !g.alarm && HubCalibrationValid(&cal));
     HubReading r;
     if (mode == REFERENCE) {
         assert(z.elapsed >= 293);
+        const AdcBlock empty = { .sum = {90770,90320,89400,90561,98630,99138,319,98722,99012} };
+        HubMeasure(&cal, &empty, 7, 7, SUPPLY_PC, &r);
+        assert(r.pc_ma == 45 && !r.ma[HUB_UP]);
         /* Check the empty-board P1 spike against learned, not hand-set, zeros. */
         AdcBlock first = { .sum = {90650,323,486,4239,16115,98829,274,1325,1208},
                            .step = {1,0,0,109,1144,-2,0,0,0} };
@@ -432,6 +472,6 @@ int main(void)
     check_empty_start();
     check_limits();
     check_guard();
-    for (int i = CLEAN; i <= DRAIN_FAULT; ++i) check_auto(i);
-    puts("PASS: two auto-zero profiles, 10 faults, 200mA after calibration, P1 ramp, OCP, ADC, port replay, guard");
+    for (int i = CLEAN; i <= DRAIN_SHORT; ++i) check_auto(i);
+    puts("PASS: empty 45mA replay, transients, 17 faults, 200mA after calibration, P1 ramp, OCP, ADC, guard");
 }

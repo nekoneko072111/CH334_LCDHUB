@@ -3,6 +3,8 @@
 #define WINDOW_BLOCKS 32u
 #define DISCHARGED_MV 200u
 #define MAX_IDLE_MA   25u
+#define MAX_REF_RISE_MV 20u
+#define CONFIRM_BLOCKS 3u
 
 static const uint8_t vi[] = { IDX_P1_V, IDX_P2_V, IDX_P3_V };
 static const uint8_t ii[] = { IDX_P1_I, IDX_P2_I, IDX_P3_I };
@@ -62,6 +64,34 @@ static uint8_t fail(HubGuard *g, HubAlarm alarm)
     return 0;
 }
 
+/* Empty-board captures: PC0 rose by 171 summed counts while PA0 only
+ * fell by 45. The voltage-corrected estimate alone then reports 45 mA.
+ * Only a small positive reference shift can qualify for a second check.
+ * The instantaneous upstream trip always uses the original estimate. */
+static uint8_t load_present(const HubAutoZero *z, const HubCalibration *cal,
+                            const AdcBlock *b, const HubReading *r)
+{
+    if (r->pc_ma <= MAX_IDLE_MA) return 0;
+    int32_t drop = (int32_t)z->off_pc_i - (int32_t)b->sum[IDX_PC_I];
+    return r->mv[HUB_UP] > z->off_pc_mv + MAX_REF_RISE_MV ||
+           HubCurrentMa(drop, cal->up_ratio) > MAX_IDLE_MA;
+}
+
+/* At switch-off an external load stops drawing through the PC shunt.
+ * Check blocks 2 and 3 while the output capacitors are still charged,
+ * not the mixed first block or the final discharged voltage. Reject a
+ * real current step or fast discharge; never learn either as offset. */
+static uint8_t check_release(HubAutoZero *z, HubGuard *g, const HubReading *r)
+{
+    if (++z->drain_blocks == 1u) return 0;
+    if (r->pc_ma + MAX_IDLE_MA < z->peak_window_ma) return fail(g, ALARM_CAL_LOAD);
+    for (unsigned i = 0; i < HUB_PORTS; ++i)
+        if (r->mv[i] * 5u < HubVoltageMv(z->sum[vi[i]]) * 3u)
+            return fail(g, ALARM_CAL_LOAD);
+    if (z->drain_blocks == 3u) BSP_ADC_PortBias(0);
+    return 0;
+}
+
 uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
                            const AdcBlock *b, uint16_t now)
 {
@@ -81,6 +111,11 @@ uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
     if (r.bias_fault) return fail(g, ALARM_ADC);
     if (r.pc_ma >= HUB_PC_PORT_MA) return fail(g, ALARM_TOTAL);
     if (z->phase == CAL_OFF || z->phase == CAL_DRAIN) {
+        if (z->phase == CAL_DRAIN) {
+            if (r.reverse_code >= 4090u * ADC_SCANS) return fail(g, ALARM_ADC);
+            if (z->peak_window_ma > MAX_IDLE_MA && z->drain_blocks < 3u)
+                return check_release(z, g, &r);
+        }
         for (unsigned i = 0; i < HUB_PORTS; ++i) {
             if (r.mv[i] > DISCHARGED_MV) {
                 z->count = 0;
@@ -88,11 +123,10 @@ uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
                 return 0;
             }
         }
-        if (z->phase == CAL_DRAIN) {
-            if (r.reverse_code >= 4090u * ADC_SCANS) return fail(g, ALARM_ADC);
-            return ++z->count >= 3u;
-        }
+        if (z->phase == CAL_DRAIN) return ++z->count >= 3u;
         if (!collect(z, b)) return 0;
+        z->off_pc_i = z->sum[IDX_PC_I];
+        z->off_pc_mv = HubVoltageMv(z->sum[IDX_PC_V]);
         cal->up_ratio = ratio(z->sum[IDX_PC_I], z->sum[IDX_PC_V]);
         if (!valid_ratio(cal->up_ratio)) return fail(g, ALARM_CAL_DATA);
         for (unsigned i = 0; i < HUB_PORTS; ++i) {
@@ -103,17 +137,27 @@ uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
         return 0;
     }
 
-    uint8_t previous = g->enabled;
-    HubGuard_Sample(g, &r, now);
-    if (g->alarm || g->faults) return fail(g, g->alarm ? g->alarm : ALARM_CAL_LOAD);
-    /* Guard schedules the next soft start as soon as the previous one
-     * settles. Cancel it before its first PWM step if we already see load. */
-    if (previous && (g->enabled != previous || !g->settling) && r.pc_ma > MAX_IDLE_MA)
-        return fail(g, ALARM_CAL_LOAD);
-    if (g->settling || g->enabled != HUB_ALL_PORTS) return 0;
+    uint8_t low = 0;
     for (unsigned i = 0; i < HUB_PORTS; ++i)
-        if (r.mv[i] + 250u < r.mv[HUB_UP]) return fail(g, ALARM_CAL_LOAD);
+        if ((g->enabled & (1u << i)) && r.mv[i] + 250u < r.mv[HUB_UP]) low |= 1u << i;
+    g->hold_ports = g->enabled && (low || load_present(z, cal, b, &r));
+    HubGuard_Sample(g, &r, now);
+    if (g->alarm) return fail(g, g->alarm);
+    if (g->faults) return fail(g, ALARM_CAL_PORT);
+    if (!g->hold_ports) z->suspect = 0;
+    if (g->settling) return 0;
+    if (g->hold_ports) {
+        z->count = 0;
+        if (++z->suspect < CONFIRM_BLOCKS) return 0;
+        g->faults = low;
+        return fail(g, low ? ALARM_CAL_PORT : ALARM_CAL_LOAD);
+    }
+    if (g->enabled != HUB_ALL_PORTS) return 0;
     if (!collect(z, b)) return 0;
+
+    AdcBlock mean = { .sum = { [IDX_PC_I] = z->sum[IDX_PC_I], [IDX_PC_V] = z->sum[IDX_PC_V] } };
+    HubMeasure(cal, &mean, 0, 0, g->supply, &r);
+    if (r.pc_ma > z->peak_window_ma) z->peak_window_ma = r.pc_ma;
 
     if (z->phase == CAL_RAW) {
         /* Fit the unbiased startup floor at the two measured voltages. */
@@ -135,7 +179,7 @@ uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
     cal->p2_reference = z->sum[IDX_P2_V];
     if (!HubCalibrationValid(cal)) return fail(g, ALARM_CAL_DATA);
     HubGuard_Stop(g, ALARM_NONE);
-    BSP_ADC_PortBias(0);
+    if (z->peak_window_ma <= MAX_IDLE_MA) BSP_ADC_PortBias(0);
     z->phase = CAL_DRAIN;
     return 0;
 }

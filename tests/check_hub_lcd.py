@@ -53,7 +53,8 @@ def record(uid, trim):
     return payload + struct.pack("<II", zlib.crc32(payload), 0x314c4143)
 
 
-def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ERASED, cut=False):
+def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ERASED, cut=False,
+        fault=None):
     delay = 160 if factory else 0
     uid, trim = (BENCH_ID, BENCH_TRIM) if calibrated else (UNIT_ID, UNIT_TRIM)
     if calibrated:
@@ -68,6 +69,7 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
     cpu.mem_write(0x1FFFF7E8, struct.pack("<III", *uid))
     cpu.mem_write(STORE, sector)
     programmed = []
+    release = None
     pins = {PA: 0, PC: 0}
     display = bytearray(240 * 320 * 2)
     args = {}
@@ -197,7 +199,7 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
         assert reg(PFIC + 0x104) & (1 << (IRQ - 32))
 
     def sample(n):
-        nonlocal startup_checked
+        nonlocal startup_checked, release
         adapter = not vibration and n >= delay + ADAPTER_BLOCK
         step = min(max(0, n - delay) // STEP_BLOCKS, len(PC_STEPS) - 1)
         if vibration:
@@ -206,18 +208,37 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
         if not calibrated and step == 0:
             # First power-up is empty. A subsequent power-up starts loaded.
             ma = [0, 0, 0] if factory else [105, 5, 5]
+            if fault == "load" and n < 100:
+                ma[0] = 90
         # The new board commissions on a 4.89 V host and subsequently
         # boots with a load on a different 5.06 V host.
         mv = [4870, 4880, 4860] if factory and not adapter else [4980, 4920, 4860]
+        if fault == "low":
+            mv[1] = 4400
         for i, port in enumerate(PORTS):
             if not reg(port, 2):
                 ma[i] = mv[i] = 0
+        pc_mv = 4890 if factory else 5060
+        if fault and n >= 100:
+            pc_mv = 5030
         channels = [0] + [v * .0495 for v in reversed(ma)] + [
-            mv[0]/4, (4890 if factory else 5060)/4, 5120/4 if adapter else 0, mv[2]/4, mv[1]/4]
+            mv[0]/4, pc_mv/4, 5120/4 if adapter else 0, mv[2]/4, mv[1]/4]
         # Supply all 64 scans, with a +2 code error corrected by SDK calibration.
         q6 = [round(v * 4096 * 64 / 3300) for v in channels]
         assert biased(1)
         q6[0] = round(q6[5] * trim[9] / 100000) - (0 if reg(ADP, 2) else round(sum(ma) * 4.53))
+        if factory and not fault and not cut and not programmed:
+            # Empty port signatures: a small PC0 rise previously produced
+            # a false UNPLUG LOAD. Model the charged tail after gate-off.
+            if reg(PORTS[0], 2):
+                q6[5] += 171
+                q6[0] -= 45
+                release = 0
+            elif release is not None and release < 3:
+                q6[5] += 171
+                q6[0] += 10
+                q6[4] = q6[7] = q6[8] = (96000, 91000, 87000)[release]
+                release += 1
         for i, (pin, vch) in enumerate(((11, 4), (10, 8), (2, 7))):
             zero, slope, ratio = trim[3*i:3*i+3]
             ratio /= 100000
@@ -277,6 +298,17 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
                     expect(136, 290, "      NORMAL", 1)
             elif factory and clock == 300:
                 expect(136, 290, " CALIBRATING", 1)
+            elif fault:
+                if clock >= 600:
+                    assert not programmed and not any(reg(p, 2) for p in (*PORTS, UP, ADP))
+                if clock in (720, 1400):
+                    expect(136, 290, " UNPLUG LOAD" if fault == "load" else "LOW P2      ", 1)
+                    expect(8, 290, "CYCLE POWER", 1)
+                    expect(56, 194, " 4.89" if clock == 720 else " 5.03")
+                    expect(152, 194, "  ---")
+                    if clock == 1400:
+                        cpu.emu_stop()
+                        return
             elif delay * 8 <= clock < stall and (clock - delay * 8 + 40) % (STEP_BLOCKS * 8) == 0:
                 external = clock >= (delay + ADAPTER_BLOCK) * 8
                 assert reg(ADP if external else UP, 2) == 4800
@@ -344,6 +376,10 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
             cpu.context_restore(context)
         irq_pending = 0
     saved = bytes(cpu.mem_read(STORE, 4096))
+    if fault:
+        assert clock == 1400 and saved == sector
+        print(f"PASS: {fault} rejected, live UP voltage, cycle power prompt, no retry or Flash writes")
+        return
     if cut:
         assert programmed[-1] == STORE + offset + 60
         assert saved[offset+60:offset+64] == b"CA\xff\xff"
@@ -353,6 +389,7 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
     assert clock > stall and not any(reg(p, 2) for p in (*PORTS, UP, ADP)), clock
     expect(136, 290, "   ADC ERROR", 1)
     if factory:
+        assert release == 3
         assert reg(FLASH+16) & 0x80 and programmed == list(range(STORE+offset, STORE+offset+64, 2))
         measured = struct.unpack_from("<11i", saved, offset+12)
         assert all(abs(a-b) <= 1 for a, b in zip(measured, trim)), measured
@@ -377,9 +414,13 @@ if __name__ == "__main__":
     parser.add_argument("--calibrated", action="store_true")
     parser.add_argument("--vibration", action="store_true")
     parser.add_argument("--power-cut", action="store_true")
+    parser.add_argument("--cal-faults", action="store_true")
     args = parser.parse_args()
     image = Path("firmware/CH32V305CCT6_HUB_METER.bin").read_bytes()
-    if args.calibrated or args.vibration:
+    if args.cal_faults:
+        for fault in ("load", "low"):
+            run(image, None, False, factory=True, fault=fault)
+    elif args.calibrated or args.vibration:
         run(image, args.preview, True, args.vibration)
     else:
         sector = ERASED

@@ -26,7 +26,7 @@ static uint32_t bias_zero(uint32_t voltage_sum, uint32_t ratio)
 
 /* With negative-input pull-down, Vout = (1.5 + k)*Vs - 1.5*Vport.
  * Subtract k*Vport, not a fixed mV offset. The divider measures Vport/4. */
-static uint32_t current_ma(int32_t delta, uint32_t ratio)
+uint32_t HubCurrentMa(int32_t delta, uint32_t ratio)
 {
     if (delta <= 0) return 0;
 
@@ -73,7 +73,7 @@ void HubMeasure(const HubCalibration *cal, const AdcBlock *block, uint8_t enable
         uint32_t zero = bias_zero(block->sum[IDX_PC_V], cal->up_ratio);
         if (out->mv[HUB_UP] >= 4200 && out->reverse_code < zero / 2u) out->bias_fault |= 8u;
         int32_t delta = (int32_t)zero - (int32_t)out->reverse_code;
-        out->pc_ma = current_ma(delta, cal->up_ratio);
+        out->pc_ma = HubCurrentMa(delta, cal->up_ratio);
         int32_t centered = (int32_t)UP_CENTER - delta;
         out->reverse_code = centered < 0 ? 0u : (uint32_t)centered;
     }
@@ -93,7 +93,7 @@ void HubMeasure(const HubCalibration *cal, const AdcBlock *block, uint8_t enable
             int32_t ref = cal->port[i].offset + (int32_t)((cal->port[i].slope_per_v * mv + 500u) / 1000u);
             if (ref > 0) zero = (uint32_t)ref;
         }
-        out->ma[i] = current_ma((int32_t)raw - (int32_t)zero, ratio);
+        out->ma[i] = HubCurrentMa((int32_t)raw - (int32_t)zero, ratio);
         downstream += out->ma[i];
     }
     /* Board loads are tapped before the shunt; UP excludes their draw. */

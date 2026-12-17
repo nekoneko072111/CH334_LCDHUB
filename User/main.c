@@ -111,7 +111,7 @@ int main(void)
         last = now;
 
         if (!calibrated) {
-            if (HubAutoZero_Sample(&learning, &calibration, &guard, &block, now)) {
+            if (!guard.alarm && HubAutoZero_Sample(&learning, &calibration, &guard, &block, now)) {
                 /* Gates are off and VBUS has discharged before programming.
                  * Resume through the normal power-source checks, not a bypass. */
                 if (!HubStore_Save(&calibration) || !HubStore_Load(&calibration))
@@ -120,7 +120,12 @@ int main(void)
                 guard = (HubGuard){0};
                 last = TIM_GetCounter(TIM2);
             }
-            if (guard.alarm) stop_with_alarm(guard.alarm);
+            /* Keep sampling after a rejected calibration. A latched fault
+             * must never start another power pulse or write a partial zero. */
+            if (guard.alarm && count++ % DISPLAY_BLOCKS == 0) {
+                HubMeasure(&calibration, &block, 0, 0, SUPPLY_OFF, &reading);
+                HubDisplay_CalStopped(&reading, guard.faults, guard.alarm);
+            }
             continue;
         }
 

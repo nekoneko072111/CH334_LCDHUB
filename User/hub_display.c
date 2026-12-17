@@ -90,6 +90,14 @@ void HubDisplay_Init(void)
     pending = FIELD_COUNT;
 }
 
+static void put_voltage(unsigned i, uint32_t mv, uint16_t color)
+{
+    char buf[16];
+    uint32_t cv = (mv + 5u) / 10u;
+    snprintf(buf, sizeof buf, "%2lu.%02lu", (unsigned long)(cv / 100u), (unsigned long)(cv % 100u));
+    put(2 * i, color, buf);
+}
+
 void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, HubAlarm alarm)
 {
     static const char *const alarms[] = {
@@ -97,7 +105,7 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
         [ALARM_INPUT] = "    VIN HIGH", [ALARM_TOTAL] = "   TOTAL OCP",
         [ALARM_ADC] = "   ADC ERROR", [ALARM_CAL_SOURCE] = "     PC ONLY",
         [ALARM_CAL_LOAD] = " UNPLUG LOAD", [ALARM_CAL_DATA] = "   CAL ERROR",
-        [ALARM_FLASH] = " FLASH ERROR"
+        [ALARM_FLASH] = " FLASH ERROR", [ALARM_CAL_PORT] = "  CHECK VBUS"
     };
     char buf[24];
     uint32_t mw = 0;
@@ -108,9 +116,7 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
             put(2 * i + 1, MUTED, "  ---");
             continue;
         }
-        uint32_t cv = (r->mv[i] + 5u) / 10u;
-        snprintf(buf, sizeof buf, "%2lu.%02lu", (unsigned long)(cv / 100u), (unsigned long)(cv % 100u));
-        put(2 * i, fault ? ALERT : COLOR_WHITE, buf);
+        put_voltage(i, r->mv[i], fault ? ALERT : COLOR_WHITE);
         if (i == HUB_UP || i == HUB_ADP) {
             /* UP: measured downstream share plus unknown board draw.
              * ADP: estimated from the three outputs, not a fifth shunt. */
@@ -131,8 +137,12 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
 
     uint32_t cw = (mw + 5u) / 10u;
     snprintf(buf, sizeof buf, "OUT %lu.%02lu W", (unsigned long)(cw / 100u), (unsigned long)(cw % 100u));
-    put(POWER, COLOR_WHITE, r ? buf : "OUT --.-- W");
-    if (alarm) put(STATUS, ALERT, alarms[alarm]);
+    put(POWER, COLOR_WHITE, r ? buf : alarm ? "CYCLE POWER" : "OUT --.-- W");
+    if (alarm == ALARM_CAL_PORT && faults) {
+        snprintf(buf, sizeof buf, "LOW%s%s%s", faults & 1 ? " P1" : "",
+                 faults & 2 ? " P2" : "", faults & 4 ? " P3" : "");
+        put(STATUS, ALERT, buf);
+    } else if (alarm) put(STATUS, ALERT, alarms[alarm]);
     else if (!r) put(STATUS, ADAPTER, " CALIBRATING");
     else if (faults) {
         snprintf(buf, sizeof buf, "OCP%s%s%s", faults & 1 ? " P1" : "",
@@ -141,6 +151,13 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
     } else if (supply == SUPPLY_OFF) put(STATUS, MUTED, "   WAIT VBUS");
     else put(STATUS, GREEN, "      NORMAL");
     pending = 0;
+}
+
+void HubDisplay_CalStopped(const HubReading *r, uint8_t faults, HubAlarm alarm)
+{
+    /* Voltages are still measured. There is no valid current zero yet. */
+    HubDisplay_Update(NULL, SUPPLY_OFF, faults, alarm);
+    for (unsigned i = 0; i < HUB_ROWS; ++i) put_voltage(i, r->mv[i], MUTED);
 }
 
 static uint8_t draw_field(unsigned index)

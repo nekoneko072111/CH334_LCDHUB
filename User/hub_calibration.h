@@ -11,6 +11,8 @@ typedef struct {
     uint8_t count, discard;
     uint32_t sum[ADC_NUM], first[ADC_NUM];
     uint32_t off_mv[HUB_PORTS];
+    uint32_t off_pc_i, off_pc_mv, peak_window_ma;
+    uint8_t suspect, drain_blocks;
 } HubAutoZero;
 
 uint8_t HubCalibrationValid(const HubCalibration *cal);

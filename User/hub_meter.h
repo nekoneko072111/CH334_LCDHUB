@@ -10,7 +10,7 @@ enum { HUB_P1, HUB_P2, HUB_P3, HUB_UP, HUB_ADP, HUB_ROWS };
 typedef enum { SUPPLY_OFF, SUPPLY_PC, SUPPLY_ADP } HubSupply;
 typedef enum {
     ALARM_NONE, ALARM_VBUS, ALARM_REVERSE, ALARM_INPUT, ALARM_TOTAL, ALARM_ADC,
-    ALARM_CAL_SOURCE, ALARM_CAL_LOAD, ALARM_CAL_DATA, ALARM_FLASH
+    ALARM_CAL_SOURCE, ALARM_CAL_LOAD, ALARM_CAL_DATA, ALARM_FLASH, ALARM_CAL_PORT
 } HubAlarm;
 
 typedef struct {
@@ -41,6 +41,7 @@ typedef struct {
 #define HUB_RATIO_SCALE 100000u
 #define HUB_PC_PORT_MA 350u
 uint32_t HubVoltageMv(uint32_t sum);
+uint32_t HubCurrentMa(int32_t delta, uint32_t ratio);
 void HubMeasure(const HubCalibration *cal, const AdcBlock *block, uint8_t enabled, uint8_t biased, HubSupply supply, HubReading *out);
 void HubMeasureDisplay(const HubCalibration *cal, const AdcBlock *block, uint8_t enabled, uint8_t biased, HubSupply supply, HubReading *out);
 HubSupply HubSelectSupply(const HubReading *r, HubSupply current);

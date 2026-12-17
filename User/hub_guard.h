@@ -13,6 +13,7 @@ typedef struct {
     uint32_t reverse_zero;
     uint16_t ramp_start, vbus_start;
     uint8_t enabled, faults, stable, waiting, ramp, settling;
+    uint8_t hold_ports;  /* Commissioning: keep checking, don't start the next port. */
 } HubGuard;
 
 void HubGuard_Stop(HubGuard *g, HubAlarm alarm);
