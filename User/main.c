@@ -110,6 +110,16 @@ int main(void)
         }
         last = now;
 
+        /* Keep the turn-on and release samples if commissioning fails.
+         * A successful calibration starts a new normal startup trace. */
+        if (index < 128u && (index || guard.enabled)) {
+            history[index].tick = now;
+            history[index].enabled = guard.enabled;
+            history[index].faults = guard.faults;
+            history[index].block = block;
+            ++index;
+        }
+
         if (!calibrated) {
             if (!guard.alarm && HubAutoZero_Sample(&learning, &calibration, &guard, &block, now)) {
                 /* Gates are off and VBUS has discharged before programming.
@@ -117,6 +127,7 @@ int main(void)
                 if (!HubStore_Save(&calibration) || !HubStore_Load(&calibration))
                     stop_with_alarm(ALARM_FLASH);
                 calibrated = 1;
+                index = 0;
                 guard = (HubGuard){0};
                 last = TIM_GetCounter(TIM2);
             }
@@ -127,14 +138,6 @@ int main(void)
                 HubDisplay_CalStopped(&reading, guard.faults, guard.alarm);
             }
             continue;
-        }
-
-        if (index < 128u && (index || guard.enabled)) {
-            history[index].tick = now;
-            history[index].enabled = guard.enabled;
-            history[index].faults = guard.faults;
-            history[index].block = block;
-            ++index;
         }
 
         uint8_t previous = guard.enabled;

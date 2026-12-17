@@ -68,13 +68,11 @@ static uint8_t fail(HubGuard *g, HubAlarm alarm)
  * fell by 45. The voltage-corrected estimate alone then reports 45 mA.
  * Only a small positive reference shift can qualify for a second check.
  * The instantaneous upstream trip always uses the original estimate. */
-static uint8_t load_present(const HubAutoZero *z, const HubCalibration *cal,
-                            const AdcBlock *b, const HubReading *r)
+static uint32_t raw_drop_ma(const HubAutoZero *z, const HubCalibration *cal,
+                            const AdcBlock *b)
 {
-    if (r->pc_ma <= MAX_IDLE_MA) return 0;
     int32_t drop = (int32_t)z->off_pc_i - (int32_t)b->sum[IDX_PC_I];
-    return r->mv[HUB_UP] > z->off_pc_mv + MAX_REF_RISE_MV ||
-           HubCurrentMa(drop, cal->up_ratio) > MAX_IDLE_MA;
+    return HubCurrentMa(drop, cal->up_ratio);
 }
 
 /* At switch-off an external load stops drawing through the PC shunt.
@@ -140,10 +138,22 @@ uint8_t HubAutoZero_Sample(HubAutoZero *z, HubCalibration *cal, HubGuard *g,
     uint8_t low = 0;
     for (unsigned i = 0; i < HUB_PORTS; ++i)
         if ((g->enabled & (1u << i)) && r.mv[i] + 250u < r.mv[HUB_UP]) low |= 1u << i;
-    g->hold_ports = g->enabled && (low || load_present(z, cal, b, &r));
+    uint8_t previous = g->enabled;
+    uint32_t raw_ma = raw_drop_ma(z, cal, b);
+    uint8_t loaded = r.pc_ma > MAX_IDLE_MA &&
+        (r.mv[HUB_UP] > z->off_pc_mv + MAX_REF_RISE_MV ||
+         (raw_ma > MAX_IDLE_MA && r.pc_ma > z->reference_ma + MAX_IDLE_MA));
+    g->hold_ports = previous && (low || loaded);
     HubGuard_Sample(g, &r, now);
     if (g->alarm) return fail(g, g->alarm);
     if (g->faults) return fail(g, ALARM_CAL_PORT);
+    /* Freeze only the voltage correction observed at the accepted P1
+     * plateau, never the PA0 current itself. P2/P3 cannot accumulate
+     * extra allowances. Final release and hard trips stay unadjusted. */
+    if (previous == 1u && g->enabled == 3u && r.pc_ma > raw_ma) {
+        uint32_t shift = r.pc_ma - raw_ma;
+        z->reference_ma = shift < MAX_IDLE_MA ? shift : MAX_IDLE_MA;
+    }
     if (!g->hold_ports) z->suspect = 0;
     if (g->settling) return 0;
     if (g->hold_ports) {

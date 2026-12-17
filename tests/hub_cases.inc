@@ -324,7 +324,7 @@ static void check_guard(void)
 enum Scenario {
     CLEAN, REFERENCE, POWERED, ADAPTER, LOADED, SHORTED, NO_BIAS, UNSTABLE,
     REVERSE, BAD_UP, LATE_ADAPTER, DRAIN_FAULT, TRANSIENT, DROOP, COLLAPSE,
-    FAST_DRAIN, LOAD_RELEASE, BIG_SHIFT, LATE_LOAD, DRAIN_SHORT
+    FAST_DRAIN, LOAD_RELEASE, BIG_SHIFT, LATE_LOAD, DRAIN_SHORT, BOARD, BOARD_LOAD
 };
 
 static void check_auto(enum Scenario mode)
@@ -402,6 +402,32 @@ static void check_auto(enum Scenario mode)
             }
         }
         if (mode == LATE_LOAD && g.hold_ports) b.sum[IDX_PC_I] = 94800;
+        if (mode == BOARD || mode == BOARD_LOAD) {
+            /* Second board: measured idle baseline, P1, P1+2, then three
+             * consecutive raw 27 mA readings with all sockets empty. */
+            static const AdcBlock all_on[] = {
+                { .sum = {90305,4327,7166,7374,96661,96962,0,96139,96668} },
+                { .sum = {90306,4341,7172,7363,96651,96966,0,96142,96664} },
+                { .sum = {90303,4326,7159,7369,96643,96951,0,96116,96658} }
+            };
+            b = (AdcBlock){ .sum = {90427,0,0,0,18,96923,6,9,12} };
+            if (pwm[0]) b = (AdcBlock){ .sum = {90403,0,0,7274,96692,97055,0,0,0} };
+            if (pwm[1]) b = (AdcBlock){ .sum = {90342,0,7160,7356,96662,96994,0,0,96468} };
+            if (pwm[2]) {
+                b = all_on[k % 3];
+                if (biased_ports)
+                    b = (AdcBlock){ .sum = {90309,89747,88953,87952,96791,96967,0,96146,96667} };
+                if (mode == BOARD_LOAD) b.sum[IDX_PC_I] -= 145;
+            }
+            if (z.phase == CAL_DRAIN && drain < 3) {
+                static const AdcBlock tail[] = {
+                    { .sum = {90427,4235,6989,7210,95001,97055,0,94437,94961} },
+                    { .sum = {90441,4027,6632,6858,90288,97095,0,89655,90131} },
+                    { .sum = {90420,3854,6326,6539,85964,97055,0,85249,85683} }
+                };
+                b = tail[drain++];
+            }
+        }
         saved = HubAutoZero_Sample(&z, &cal, &g, &b, now);
         assert(!pwm[PWR_A]);
         for (unsigned j = 0; j < 8; ++j) HubGuard_Ramp(&g, ++now);
@@ -409,6 +435,15 @@ static void check_auto(enum Scenario mode)
     }
     assert(!biased_ports && !g.enabled && !g.ramp);
     for (unsigned j = 0; j < PWR_NUM; ++j) assert(!pwm[j]);
+    if (mode == BOARD) {
+        assert(saved && !g.alarm && drain == 3 && HubCalibrationValid(&cal));
+        assert(cal.up_ratio == 93298 && z.peak_window_ma > 25 && z.reference_ma == 25);
+        const AdcBlock restart = { .sum = {90308,89749,88951,87947,96794,96964,0,96146,96672} };
+        HubReading r;
+        HubMeasure(&cal, &restart, 7, 7, SUPPLY_PC, &r);
+        assert(!r.bias_fault && r.ma[HUB_UP] < 5 && r.mv[HUB_UP] == 4883);
+        return;
+    }
     if (mode != CLEAN && mode != REFERENCE && mode != TRANSIENT) {
         static const HubAlarm reason[] = {
             [POWERED] = ALARM_VBUS, [ADAPTER] = ALARM_CAL_SOURCE, [LOADED] = ALARM_CAL_LOAD,
@@ -417,12 +452,14 @@ static void check_auto(enum Scenario mode)
             [LATE_ADAPTER] = ALARM_CAL_SOURCE, [DRAIN_FAULT] = ALARM_ADC,
             [DROOP] = ALARM_CAL_PORT, [COLLAPSE] = ALARM_CAL_PORT,
             [FAST_DRAIN] = ALARM_CAL_LOAD, [LOAD_RELEASE] = ALARM_CAL_LOAD,
-            [BIG_SHIFT] = ALARM_CAL_LOAD, [LATE_LOAD] = ALARM_CAL_LOAD, [DRAIN_SHORT] = ALARM_TOTAL
+            [BIG_SHIFT] = ALARM_CAL_LOAD, [LATE_LOAD] = ALARM_CAL_LOAD, [DRAIN_SHORT] = ALARM_TOTAL,
+            [BOARD_LOAD] = ALARM_CAL_LOAD
         };
         assert(!saved && g.alarm == reason[mode]);
         if (mode == DROOP || mode == COLLAPSE) assert(g.faults == 2);
         if (mode == FAST_DRAIN || mode == LOAD_RELEASE) assert(drain == 2);
         if (mode == DRAIN_SHORT) assert(drain == 1);
+        if (mode == BOARD_LOAD) assert(!drain && z.phase == CAL_RAW);
         return;
     }
     if (mode == TRANSIENT) assert(glitches == 3);
@@ -472,6 +509,6 @@ int main(void)
     check_empty_start();
     check_limits();
     check_guard();
-    for (int i = CLEAN; i <= DRAIN_SHORT; ++i) check_auto(i);
-    puts("PASS: empty 45mA replay, transients, 17 faults, 200mA after calibration, P1 ramp, OCP, ADC, guard");
+    for (int i = CLEAN; i <= BOARD_LOAD; ++i) check_auto(i);
+    puts("PASS: two empty-board replays, transients, 18 faults, 200mA after calibration, P1 ramp, OCP, ADC, guard");
 }

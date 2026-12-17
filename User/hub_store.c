@@ -7,6 +7,8 @@
 extern const volatile uint32_t __hub_cal_base[];
 #define UID ((const volatile uint32_t *)0x1ffff7e8u)
 #define COMMIT_V1 0x314c4143u
+/* On CH32V30x, an erased half-word reads 0xE339, not 0xFFFF. */
+#define ERASED_WORD 0xe339e339u
 #define WORDS 16u
 #define SLOTS (4096u / (WORDS * 4u))
 
@@ -58,14 +60,14 @@ uint8_t HubStore_Save(const HubCalibration *cal)
     for (unsigned i = 0; i < SLOTS; ++i) {
         const volatile uint32_t *dst = &__hub_cal_base[i * WORDS];
         unsigned j = 0;
-        while (j < WORDS && dst[j] == UINT32_MAX) ++j;
+        while (j < WORDS && dst[j] == ERASED_WORD) ++j;
         if (j != WORDS) continue;
 
         /* Program and read back each word, leaving the commit marker last. */
         FLASH_Unlock();
         FLASH_ClearFlag(FLASH_FLAG_EOP | FLASH_FLAG_WRPRTERR);
         for (j = 0; j < WORDS; ++j) {
-            if (rec.word[j] != UINT32_MAX &&
+            if (rec.word[j] != ERASED_WORD &&
                 FLASH_ProgramWord((uint32_t)&dst[j], rec.word[j]) != FLASH_COMPLETE) break;
             if (dst[j] != rec.word[j]) break;
         }

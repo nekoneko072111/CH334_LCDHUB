@@ -21,9 +21,9 @@ EXTI, PFIC, IRQ = 0x40010400, 0xE000E000, 56
 PORTS = (0x40012C34, 0x40012C38, 0x40012C3C)
 ADP, UP = 0x40013434, 0x40000840
 FLASH, STORE = 0x40022000, 0x0801F000
-ERASED = b"\xff" * 4096
+ERASED = struct.pack("<H", 0xE339) * 2048  # CH32V305 erased half-words
 BENCH_ID = (0x0DE0ABCD, 0x75CFBC22, 0xE339E339)
-UNIT_ID = (0x11223344, 0x55667788, 0x99AABBCC)
+UNIT_ID = (0x11223344, 0x55667788, 0xE339E339)
 BENCH_TRIM = (200, 1440, 91818, 185, 1382, 90268, 115, 832, 91473, 91567, 99040)
 UNIT_TRIM = (150, 1055, 101000, 220, 1390, 84000, 100, 722, 97000, 95000)
 SCL, SDA, DC, CS = 32, 128, 64, 16
@@ -121,7 +121,7 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
 
     def program(_, access, addr, size, value, data):
         assert factory and size == 2 and reg(FLASH+16) & 1
-        assert reg(addr, size) == 0xffff and not any(reg(p, 2) for p in (*PORTS, UP, ADP))
+        assert reg(addr, size) == 0xe339 and not any(reg(p, 2) for p in (*PORTS, UP, ADP))
         programmed.append(addr)
         if cut and addr == STORE + offset + 60:
             cpu.emu_stop()  # Interrupt the commit marker between half-words.
@@ -382,7 +382,7 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
         return
     if cut:
         assert programmed[-1] == STORE + offset + 60
-        assert saved[offset+60:offset+64] == b"CA\xff\xff"
+        assert saved[offset+60:offset+64] == b"CA" + ERASED[:2]
         assert saved[:offset] == sector[:offset]
         return saved
     assert startup_checked == calibrated
@@ -390,11 +390,14 @@ def run(image, preview, calibrated, vibration=False, *, factory=False, sector=ER
     expect(136, 290, "   ADC ERROR", 1)
     if factory:
         assert release == 3
-        assert reg(FLASH+16) & 0x80 and programmed == list(range(STORE+offset, STORE+offset+64, 2))
         measured = struct.unpack_from("<11i", saved, offset+12)
         assert all(abs(a-b) <= 1 for a, b in zip(measured, trim)), measured
         assert measured[10] == round(4880 * 65536 / 3300)
-        assert saved == sector[:offset] + record(uid, measured) + sector[offset+64:]
+        entry = record(uid, measured)
+        expected = [STORE + offset + j + half for j in range(0, 64, 4)
+                    if entry[j:j+4] != ERASED[:4] for half in (0, 2)]
+        assert reg(FLASH+16) & 0x80 and programmed == expected
+        assert saved == sector[:offset] + entry + sector[offset+64:]
         print("PASS: factory calibration, 4 zeros, gates off for Flash write, CRC, commit last")
     else:
         assert not programmed and sector == saved
@@ -429,10 +432,11 @@ if __name__ == "__main__":
             corrupt = bytearray(record(UNIT_ID, BENCH_TRIM))
             corrupt[56] ^= 1
             invalid = record(UNIT_ID, (*BENCH_TRIM[:9], 0, 99040))
-            sector = foreign + corrupt + invalid + ERASED[192:]
+            # Programmed FFs are not an available slot on this MCU.
+            sector = foreign + corrupt + invalid + b"\xff" * 64 + ERASED[256:]
             sector = run(image, None, False, factory=True, sector=sector, cut=True)
         saved = run(image, args.preview, False, factory=True, sector=sector)
         run(image, None, False, sector=saved)
         print("PASS: loaded restart with original calibration, no further Flash programming")
         if args.power_cut:
-            print("PASS: rejected wrong UID, CRC, invalid coefficients and torn write; preserved all four slots")
+            print("PASS: preserved wrong UID, CRC, invalid coefficients, programmed FFs and torn write")
