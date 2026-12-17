@@ -117,10 +117,10 @@ void BSP_ADC_PortBias(uint8_t ports)
     bias_input(GPIO_Pin_2,  ports & 4u);
 }
 
-void BSP_ADC_Init(uint8_t bias_up)
+void BSP_ADC_Init(void)
 {
     adc_gpio_init();
-    if (bias_up) bias_input(GPIO_Pin_1, 1);
+    bias_input(GPIO_Pin_1, 1);
     opa_init();
     adc_init();
     dma_init();

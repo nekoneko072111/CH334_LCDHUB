@@ -26,7 +26,7 @@ typedef struct {
     int16_t step[ADC_NUM]; /* 单块内末四轮与首四轮的均值差，单位为 ADC 码 */
 } AdcBlock;
 
-void BSP_ADC_Init(uint8_t bias_up);
+void BSP_ADC_Init(void);
 void BSP_ADC_PortBias(uint8_t ports);
 /* 1: 新的完整块；0: 等待下一块；-1: DMA 错误。 */
 int BSP_ADC_ReadBlock(AdcBlock *out);

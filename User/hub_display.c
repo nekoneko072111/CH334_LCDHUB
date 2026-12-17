@@ -95,7 +95,9 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
     static const char *const alarms[] = {
         [ALARM_VBUS] = "   VBUS HIGH", [ALARM_REVERSE] = "   BACKFEED",
         [ALARM_INPUT] = "    VIN HIGH", [ALARM_TOTAL] = "   TOTAL OCP",
-        [ALARM_ADC] = "   ADC ERROR"
+        [ALARM_ADC] = "   ADC ERROR", [ALARM_CAL_SOURCE] = "     PC ONLY",
+        [ALARM_CAL_LOAD] = " UNPLUG LOAD", [ALARM_CAL_DATA] = "   CAL ERROR",
+        [ALARM_FLASH] = " FLASH ERROR"
     };
     char buf[24];
     uint32_t mw = 0;
@@ -131,6 +133,7 @@ void HubDisplay_Update(const HubReading *r, HubSupply supply, uint8_t faults, Hu
     snprintf(buf, sizeof buf, "OUT %lu.%02lu W", (unsigned long)(cw / 100u), (unsigned long)(cw % 100u));
     put(POWER, COLOR_WHITE, r ? buf : "OUT --.-- W");
     if (alarm) put(STATUS, ALERT, alarms[alarm]);
+    else if (!r) put(STATUS, ADAPTER, " CALIBRATING");
     else if (faults) {
         snprintf(buf, sizeof buf, "OCP%s%s%s", faults & 1 ? " P1" : "",
                  faults & 2 ? " P2" : "", faults & 4 ? " P3" : "");

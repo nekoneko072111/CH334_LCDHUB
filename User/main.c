@@ -37,10 +37,14 @@ int main(void)
 
 #include "hub_display.h"
 #include "hub_guard.h"
+#include "hub_calibration.h"
+#include "hub_store.h"
 #include "hub_vibration.h"
 
 #define DISPLAY_BLOCKS 32u
 static HubGuard guard;
+static HubCalibration calibration;
+static HubAutoZero learning;
 
 /* 供调试器读数：校正过的平均 ADC 码 x 64，顺序见 bsp_adc.h。 */
 volatile AdcBlock hub_adc_mean;
@@ -64,6 +68,13 @@ static void clock_init(void)
     TIM_Cmd(TIM2, ENABLE);
 }
 
+static void stop_with_alarm(HubAlarm alarm)
+{
+    HubGuard_Stop(&guard, alarm);
+    HubDisplay_Update(NULL, SUPPLY_OFF, 0, alarm);
+    for (;;) HubDisplay_DrawOne(VIBRATION_IDLE);
+}
+
 int main(void)
 {
     SystemCoreClockUpdate();
@@ -72,10 +83,10 @@ int main(void)
     LCD_Init();
     HubDisplay_Init();
     LCD_Backlight(1);
-    const volatile uint32_t *uid = (const volatile uint32_t *)0x1ffff7e8u;
-    uint8_t calibrated = HubMeter_Bind(uid[0], uid[1]);
+    uint8_t calibrated = HubStore_Load(&calibration);
+    if (!calibrated) HubDisplay_Update(NULL, SUPPLY_OFF, 0, ALARM_NONE);
     uint8_t biased = 0;
-    BSP_ADC_Init(calibrated);
+    BSP_ADC_Init();
     HubVibration_Init();
     clock_init();
 
@@ -87,13 +98,10 @@ int main(void)
     for (;;) {
         int ready = BSP_ADC_ReadBlock(&block);
         uint16_t now = TIM_GetCounter(TIM2);
-        if (ready < 0 || (uint16_t)(now - last) > HUB_TICKS(12)) {
-            HubGuard_Stop(&guard, ALARM_ADC);
-            HubDisplay_Update(NULL, SUPPLY_OFF, 0, ALARM_ADC);
-            for (;;) HubDisplay_DrawOne(VIBRATION_IDLE);
-        }
+        if (ready < 0 || (uint16_t)(now - last) > HUB_TICKS(12))
+            stop_with_alarm(ALARM_ADC);
         if (!ready) {
-            uint8_t normal = guard.enabled == HUB_ALL_PORTS && !guard.settling &&
+            uint8_t normal = calibrated && guard.enabled == HUB_ALL_PORTS && !guard.settling &&
                              !guard.faults && !guard.alarm;
             VibrationPhase phase = HubVibration_Poll(now, normal);
             if (guard.ramp) HubGuard_Ramp(&guard, now);
@@ -101,6 +109,20 @@ int main(void)
             continue;
         }
         last = now;
+
+        if (!calibrated) {
+            if (HubAutoZero_Sample(&learning, &calibration, &guard, &block, now)) {
+                /* Gates are off and VBUS has discharged before programming.
+                 * Resume through the normal power-source checks, not a bypass. */
+                if (!HubStore_Save(&calibration) || !HubStore_Load(&calibration))
+                    stop_with_alarm(ALARM_FLASH);
+                calibrated = 1;
+                guard = (HubGuard){0};
+                last = TIM_GetCounter(TIM2);
+            }
+            if (guard.alarm) stop_with_alarm(guard.alarm);
+            continue;
+        }
 
         if (index < 128u && (index || guard.enabled)) {
             history[index].tick = now;
@@ -114,13 +136,13 @@ int main(void)
         HubSupply supply = guard.supply;
         HubAlarm alarm = guard.alarm;
         /* 保护始终用未做显示补偿的读数。 */
-        HubMeasure(&block, guard.enabled, biased, guard.supply, &reading);
+        HubMeasure(&calibration, &block, guard.enabled, biased, guard.supply, &reading);
         HubGuard_Sample(&guard, &reading, now);
 
         /* 电压分压器有滤波电容。软启动先按原量程保护，电压稳定后
            再切换该口，避免把充电时的电压滞后换算成数安培的假电流。 */
         uint8_t next = biased & guard.enabled;
-        if (calibrated && (!guard.settling || (uint16_t)(now - guard.ramp_start) >= HUB_TICKS(10)))
+        if (!guard.settling || (uint16_t)(now - guard.ramp_start) >= HUB_TICKS(10))
             next = guard.enabled;
         uint8_t changed = guard.enabled != previous || guard.supply != supply || guard.alarm != alarm;
         if (next != biased || changed) {
@@ -131,7 +153,7 @@ int main(void)
             count = 0;
             acc = (AdcBlock){0};
             if (!changed) continue;
-            HubMeasureDisplay(&block, guard.enabled, biased, guard.supply, &reading);
+            HubMeasureDisplay(&calibration, &block, guard.enabled, biased, guard.supply, &reading);
             HubDisplay_Update(&reading, guard.supply, guard.faults, guard.alarm);
             continue;
         }
@@ -142,7 +164,7 @@ int main(void)
             for (unsigned i = 0; i < ADC_NUM; ++i)
                 acc.sum[i] = (acc.sum[i] + DISPLAY_BLOCKS / 2u) / DISPLAY_BLOCKS;
             hub_adc_mean = acc;
-            HubMeasureDisplay(&acc, guard.enabled, biased, guard.supply, &reading);
+            HubMeasureDisplay(&calibration, &acc, guard.enabled, biased, guard.supply, &reading);
             HubDisplay_Update(&reading, guard.supply, guard.faults, guard.alarm);
             count = 0;
             acc = (AdcBlock){0};
