@@ -1,0 +1,9 @@
+# Build output
+obj/
+*.o
+*.d
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
